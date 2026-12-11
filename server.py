@@ -92,8 +92,8 @@ def info(request: Request, url: str = Query(...)):
     except Exception as e:
         msg = str(e)
         print("INFO ERROR", url, msg[:500], flush=True)
-        if "not a bot" in msg or "Sign in" in msg:
-            raise HTTPException(422, "YouTube đang chặn máy chủ tải. Hãy thử lại sau.")
+        if check_url(url) in ("youtube.com", "youtu.be"):
+            raise HTTPException(422, "YouTube đang chặn máy chủ tải, tạm thời chưa tải được video YouTube. Facebook và TikTok vẫn dùng bình thường.")
         raise HTTPException(422, "Không lấy được video (riêng tư, đã xoá hoặc bị chặn).")
 
     heights = sorted({f.get("height") for f in d.get("formats") or [] if f.get("vcodec") not in (None, "none") and f.get("height")}, reverse=True)
