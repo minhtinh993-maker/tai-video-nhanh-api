@@ -8,29 +8,35 @@ API:
   GET /download?url=...&q=720      -> tải video MP4 tối đa 720p (q = 1080, 720, 480, 360)
   GET /download?url=...&q=mp3      -> chỉ âm thanh MP3
 """
+import html
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
+import urllib.request
 from collections import defaultdict
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse, urlunparse
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.background import BackgroundTask
 from yt_dlp import YoutubeDL
 
 API_KEY = os.environ.get("API_KEY", "")            # trùng với BACKEND_KEY của Worker (tuỳ chọn)
 MAX_SECONDS = int(os.environ.get("MAX_SECONDS", "3600"))  # từ chối video dài hơn 1 giờ
-RATE_PER_HOUR = int(os.environ.get("RATE_PER_HOUR", "30"))  # số lượt tải mỗi IP mỗi giờ
-ALLOWED = ("youtube.com", "youtu.be", "facebook.com", "fb.watch", "fb.com", "tiktok.com")
+RATE_PER_HOUR = int(os.environ.get("RATE_PER_HOUR", "60"))  # số lượt tải mỗi người (IP) mỗi giờ
+MAX_PARALLEL = int(os.environ.get("MAX_PARALLEL", "2"))     # số lượt tải chạy cùng lúc (gói Free chỉ có 512 MB RAM)
+ALLOWED = ("youtube.com", "youtu.be", "facebook.com", "fb.watch", "fb.com", "fb.me", "tiktok.com")
+FB_DOMAINS = ("facebook.com", "fb.watch", "fb.com", "fb.me")
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 HEIGHTS = [1080, 720, 480, 360]
 
-# Cookie (tuỳ chọn) cho YouTube khi máy chủ bị hỏi "Sign in to confirm you're not a bot".
-# Dán nội dung file cookies.txt (định dạng Netscape) vào biến môi trường YT_COOKIES.
+# Cookie (tuỳ chọn), định dạng Netscape cookies.txt, dán vào biến môi trường YT_COOKIES.
+# Dùng cho YouTube khi bị hỏi "Sign in to confirm you're not a bot", hoặc video Facebook cần đăng nhập.
 COOKIE_FILE = ""
 if os.environ.get("YT_COOKIES", "").strip():
     COOKIE_FILE = os.path.join(tempfile.gettempdir(), "yt_cookies.txt")
@@ -51,6 +57,7 @@ def cookie_args() -> list:
 app = FastAPI(title="TaiNhanh API")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET"], allow_headers=["*"])
 _hits: dict[str, list[float]] = defaultdict(list)
+_slots = threading.BoundedSemaphore(MAX_PARALLEL)
 
 
 def check_url(url: str) -> str:
@@ -61,14 +68,125 @@ def check_url(url: str) -> str:
     raise HTTPException(400, "Chỉ hỗ trợ TikTok, Facebook, YouTube.")
 
 
+def client_ip(request: Request) -> str:
+    # Render đứng sau proxy: IP thật của người dùng nằm ở đầu X-Forwarded-For.
+    # (Trước đây lấy nhầm IP của proxy nên mọi người dùng chung 30 lượt mỗi giờ.)
+    for h in ("cf-connecting-ip", "true-client-ip", "x-forwarded-for"):
+        v = request.headers.get(h)
+        if v:
+            return v.split(",")[0].strip()
+    return request.client.host if request.client else "?"
+
+
 def rate_limit(request: Request) -> None:
-    ip = request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "?")
+    ip = client_ip(request)
     now = time.time()
     hits = [t for t in _hits[ip] if now - t < 3600]
     if len(hits) >= RATE_PER_HOUR:
         raise HTTPException(429, "Bạn tải quá nhiều trong 1 giờ. Hãy thử lại sau.")
     hits.append(now)
     _hits[ip] = hits
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+_opener = urllib.request.build_opener(_NoRedirect)
+_FB_JUNK = {"mibextid", "rdid", "share_url", "sfnsn", "ref", "refsrc", "s", "fs", "_rdr", "app", "__cft__[0]", "__tn__", "notif_id", "notif_t", "paipv", "eav", "comment_id", "reply_comment_id"}
+
+
+def _clean_fb(u: str) -> str:
+    p = urlparse(u)
+    host = (p.hostname or "").lower()
+    if host.endswith("facebook.com") and host not in ("www.facebook.com", "facebook.com"):
+        host = "www.facebook.com"  # m., web., mbasic., vi-vn. ... -> www
+    qs = {k: v for k, v in parse_qs(p.query, keep_blank_values=False).items() if k not in _FB_JUNK and not k.startswith("__")}
+    return urlunparse(("https", host or p.netloc, p.path, "", urlencode(qs, doseq=True), ""))
+
+
+def _resolve_fb(u: str) -> str:
+    """Link rút gọn (facebook.com/share/v/..., /share/r/..., fb.watch/...) -> link video đầy đủ."""
+    cur = u
+    for _ in range(6):
+        path = urlparse(cur).path
+        short = urlparse(cur).hostname in ("fb.watch", "fb.me") or path.startswith("/share/")
+        if not short:
+            break
+        try:
+            req = urllib.request.Request(cur, headers={"user-agent": UA, "accept-language": "vi-VN,vi;q=0.9,en;q=0.8"})
+            r = _opener.open(req, timeout=12)
+            loc = None
+            r.close()
+        except urllib.error.HTTPError as e:  # 301/302 vì không cho tự chuyển hướng
+            loc = e.headers.get("location")
+        except Exception as e:
+            print("RESOLVE ERROR", cur, e, flush=True)
+            break
+        if not loc:
+            break
+        loc = urljoin(cur, loc)
+        lp = urlparse(loc)
+        if "login" in lp.path:  # Facebook bắt đăng nhập, link thật nằm trong tham số next
+            nxt = parse_qs(lp.query).get("next", [""])[0]
+            if nxt:
+                loc = nxt
+            else:
+                break
+        cur = loc
+    return cur
+
+
+def normalize(url: str) -> str:
+    url = url.strip()
+    if check_url(url) in FB_DOMAINS:
+        url = _clean_fb(_resolve_fb(_clean_fb(url)))
+    return url
+
+
+def _fb_error(msg: str) -> str:
+    m = msg.lower()
+    if "login" in m or "log in" in m or "cookies" in m or "private" in m or "permission" in m:
+        return "Video này ở chế độ riêng tư, trong nhóm kín hoặc cần đăng nhập Facebook, nên không tải được. Hãy thử video để Công khai."
+    if "no video" in m or "unsupported url" in m or "no formats" in m:
+        return "Không tìm thấy video trong link này. Hãy mở bài viết, bấm vào video rồi chép link của chính video đó (Chia sẻ, Sao chép liên kết)."
+    return "Không lấy được video Facebook này. Có thể video đã bị xoá, để riêng tư, hoặc Facebook đang chặn. Hãy thử lại sau ít phút."
+
+
+def _pick_video(d: dict) -> dict:
+    """Bài viết có nhiều video trả về danh sách: lấy video đầu tiên có hình."""
+    if d.get("formats") or not d.get("entries"):
+        return d
+    for e in d.get("entries") or []:
+        if e and e.get("formats"):
+            return e
+    return d
+
+
+def extract(url: str) -> dict:
+    last = None
+    for attempt in range(2):  # Facebook hay lỗi tạm thời, thử lại một lần
+        try:
+            with YoutubeDL({**ydl_opts(), "noplaylist": True, "extract_flat": False}) as ydl:
+                return _pick_video(ydl.extract_info(url, download=False))
+        except Exception as e:
+            last = e
+            msg = str(e).lower()
+            if "login" in msg or "private" in msg or "unsupported url" in msg or "429" in msg:
+                break
+            time.sleep(1.5)
+    raise last
+
+
+def error_page(text: str, status: int = 422) -> HTMLResponse:
+    return HTMLResponse(
+        "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+        "<title>Không tải được</title><body style='font:16px/1.6 system-ui,sans-serif;max-width:520px;margin:15vh auto;padding:0 20px;text-align:center'>"
+        f"<h2>Không tải được video</h2><p>{html.escape(text)}</p>"
+        "<p><a href='https://tai-video-nhanh.pages.dev/' style='color:#7c3aed;font-weight:600'>Quay lại TảiNhanh</a></p>",
+        status_code=status,
+    )
 
 
 def safe_name(s: str) -> str:
@@ -85,16 +203,23 @@ async def http_error(_, exc: HTTPException):
 def info(request: Request, url: str = Query(...)):
     if API_KEY and request.headers.get("x-api-key") != API_KEY:
         raise HTTPException(401, "Sai khoá API.")
-    check_url(url)
+    site = check_url(url)
+    url = normalize(url)
     try:
-        with YoutubeDL(ydl_opts()) as ydl:
-            d = ydl.extract_info(url, download=False)
+        d = extract(url)
     except Exception as e:
         msg = str(e)
         print("INFO ERROR", url, msg[:500], flush=True)
-        if check_url(url) in ("youtube.com", "youtu.be"):
+        if site in ("youtube.com", "youtu.be"):
             raise HTTPException(422, "YouTube đang chặn máy chủ tải, tạm thời chưa tải được video YouTube. Facebook và TikTok vẫn dùng bình thường.")
+        if site in FB_DOMAINS:
+            raise HTTPException(422, _fb_error(msg))
         raise HTTPException(422, "Không lấy được video (riêng tư, đã xoá hoặc bị chặn).")
+    if not d.get("formats") and not d.get("url"):
+        raise HTTPException(422, "Không tìm thấy video trong link này. Hãy chép link của chính video đó.")
+    # Dùng link riêng của video (bài viết nhiều video, link rút gọn) cho bước tải.
+    if str(d.get("webpage_url") or "").startswith("http"):
+        url = d["webpage_url"]
 
     heights = sorted({f.get("height") for f in d.get("formats") or [] if f.get("vcodec") not in (None, "none") and f.get("height")}, reverse=True)
     top = heights[0] if heights else 0
@@ -125,8 +250,21 @@ def info(request: Request, url: str = Query(...)):
 
 @app.get("/download")
 def download(request: Request, url: str = Query(...), q: str = Query("720")):
-    check_url(url)
-    rate_limit(request)
+    try:
+        site = check_url(url)
+        rate_limit(request)
+    except HTTPException as e:
+        return error_page(e.detail, e.status_code)
+    url = normalize(url)
+    if not _slots.acquire(timeout=120):
+        return error_page("Máy chủ đang bận tải video khác. Bạn đợi khoảng 1 phút rồi bấm tải lại nhé.", 503)
+    try:
+        return _download(url, q, site)
+    finally:
+        _slots.release()
+
+
+def _download(url: str, q: str, site: str):
     tmp = tempfile.mkdtemp(prefix="tn_")
     out = os.path.join(tmp, "%(title).60s.%(ext)s")
     if q == "mp3":
@@ -136,7 +274,7 @@ def download(request: Request, url: str = Query(...), q: str = Query("720")):
         args = ["-f", f"bv*[height<={h}]+ba/b[height<={h}]/b", "--merge-output-format", "mp4", "-S", "vcodec:h264,acodec:m4a"]
     else:
         args = ["-f", "bv*+ba/b", "--merge-output-format", "mp4"]
-    cmd = ["yt-dlp", *cookie_args(), "--no-playlist", "--match-filter", f"duration<={MAX_SECONDS}", "-o", out, *args, url]
+    cmd = ["yt-dlp", *cookie_args(), "--no-playlist", "--playlist-items", "1", "--match-filter", f"duration<={MAX_SECONDS}", "-o", out, *args, url]
     try:
         p = subprocess.run(cmd, timeout=900, capture_output=True, text=True)
         if p.returncode != 0:
@@ -147,13 +285,14 @@ def download(request: Request, url: str = Query(...), q: str = Query("720")):
             raise HTTPException(422, "Không tải được video (có thể video quá dài hoặc bị giới hạn).")
     except subprocess.CalledProcessError:
         shutil.rmtree(tmp, ignore_errors=True)
-        raise HTTPException(422, "Không tải được video. Nền tảng có thể đang chặn, hãy thử lại sau.")
+        err = p.stderr if "p" in locals() and p.stderr else ""
+        return error_page(_fb_error(err) if site in FB_DOMAINS else "Nền tảng có thể đang chặn, hãy thử lại sau.")
     except subprocess.TimeoutExpired:
         shutil.rmtree(tmp, ignore_errors=True)
-        raise HTTPException(504, "Tải quá lâu, hãy chọn chất lượng thấp hơn.")
-    except HTTPException:
+        return error_page("Tải quá lâu, hãy chọn chất lượng thấp hơn.", 504)
+    except HTTPException as e:
         shutil.rmtree(tmp, ignore_errors=True)
-        raise
+        return error_page(e.detail, e.status_code)
     path = os.path.join(tmp, files[0])
     base, ext = os.path.splitext(files[0])
     name = safe_name(base) + (f"_{q}p" if q.isdigit() else "") + ext
