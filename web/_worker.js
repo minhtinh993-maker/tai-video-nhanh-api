@@ -72,7 +72,7 @@ function detect(s) {
   const is = (d) => h === d || h.endsWith("." + d);
   if (is("tiktok.com")) return "tiktok";
   if (is("youtube.com") || is("youtu.be")) return "youtube";
-  if (is("facebook.com") || is("fb.watch") || is("fb.com")) return "facebook";
+  if (is("facebook.com") || is("fb.watch") || is("fb.com") || is("fb.me")) return "facebook";
   return null;
 }
 
@@ -93,10 +93,17 @@ async function handleAny(url, env) {
     return json({ ok: false, error: "Facebook và YouTube chưa được bật." }, 503);
   }
   try {
-    const r = await fetch(base + "/info?url=" + encodeURIComponent(link), {
-      headers: env.BACKEND_KEY ? { "x-api-key": env.BACKEND_KEY } : {},
-    });
-    const d = await r.json();
+    // Thử lại một lần nếu máy chủ tải vừa khởi động lại hoặc trả lỗi tạm thời.
+    let r, d;
+    for (let i = 0; i < 2; i++) {
+      r = await fetch(base + "/info?url=" + encodeURIComponent(link), {
+        headers: env.BACKEND_KEY ? { "x-api-key": env.BACKEND_KEY } : {},
+      });
+      try { d = await r.json(); } catch (_) { d = null; }
+      if (d && r.status < 500) break;
+      await sleep(2500);
+    }
+    if (!d) throw new Error("bad backend");
     if (d.ok) {
       d.platform = platform;
       // Link tải trỏ thẳng về máy chủ tải: video không đi qua Worker.
@@ -439,7 +446,7 @@ const cnum = (n) => new Intl.NumberFormat("vi-VN", { notation: "compact", maximu
 const time = (s) => { s = Math.round(s); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = String(s % 60).padStart(2, "0"); return h ? h + ":" + String(m).padStart(2, "0") + ":" + x : m + ":" + x; };
 const detect = (s) => { let h; try { h = new URL(s).hostname.toLowerCase(); } catch (e) { return null; }
   const is = (d) => h === d || h.endsWith("." + d);
-  return is("tiktok.com") ? "tiktok" : is("youtube.com") || is("youtu.be") ? "youtube" : is("facebook.com") || is("fb.watch") || is("fb.com") ? "facebook" : null; };
+  return is("tiktok.com") ? "tiktok" : is("youtube.com") || is("youtu.be") ? "youtube" : is("facebook.com") || is("fb.watch") || is("fb.com") || is("fb.me") ? "facebook" : null; };
 const icons = document.querySelectorAll(".pfs svg");
 const mark = () => { const p = detect(u.value.trim()); icons.forEach((i) => i.classList.toggle("on", i.dataset.p === p)); };
 const say = (t, err) => { msg.textContent = t || ""; msg.className = "msg" + (err ? " err" : ""); };
