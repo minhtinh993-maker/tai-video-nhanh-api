@@ -103,6 +103,13 @@ def _clean_fb(u: str) -> str:
     if host.endswith("facebook.com") and host not in ("www.facebook.com", "facebook.com"):
         host = "www.facebook.com"  # m., web., mbasic., vi-vn. ... -> www
     qs = {k: v for k, v in parse_qs(p.query, keep_blank_values=False).items() if k not in _FB_JUNK and not k.startswith("__")}
+    vid = (qs.get("v") or [""])[0]
+    if host.endswith("facebook.com") and vid.isdigit() and not p.path.startswith("/watch"):
+        # video.php?v=ID, photo.php?v=ID... bắt đăng nhập; dạng /watch/?v=ID thì không.
+        return f"https://www.facebook.com/watch/?v={vid}"
+    m = re.match(r"^/(?:[^/]+/)?videos/(?:[^/]+/)?(\d{6,})", p.path)
+    if host.endswith("facebook.com") and m:
+        return f"https://www.facebook.com/watch/?v={m.group(1)}"
     return urlunparse(("https", host or p.netloc, p.path, "", urlencode(qs, doseq=True), ""))
 
 
