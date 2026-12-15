@@ -201,15 +201,43 @@ def error_page(text: str, status: int = 422) -> HTMLResponse:
 
 AUDIO = {
     # q: (nhãn, ghi chú, tham số yt-dlp)
-    "mp3": ("MP3", "Nhạc MP3 320kbps, nghe được mọi nơi", ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "320K"]),
-    "m4a": ("M4A gốc", "Âm thanh gốc, không chuyển đổi", ["-f", "ba[ext=m4a]/ba[acodec^=mp4a]/ba/b", "-x", "--audio-format", "m4a"]),
-    "flac": ("FLAC", "Lossless, giữ nguyên chất lượng gốc", ["-f", "ba/b", "-x", "--audio-format", "flac"]),
-    "wav": ("WAV", "Lossless không nén, file rất nặng", ["-f", "ba/b", "-x", "--audio-format", "wav"]),
+    # q: (nhãn, ghi chú, tham số ffmpeg cho âm thanh, đuôi file, kiểu file)
+    "mp3": ("MP3", "Nhạc MP3 320kbps, nghe được mọi nơi", ["-c:a", "libmp3lame", "-b:a", "320k"], "mp3", "audio/mpeg"),
+    "m4a": ("M4A gốc", "Âm thanh gốc, không chuyển đổi", None, "m4a", "audio/mp4"),
+    "flac": ("FLAC", "Lossless, giữ nguyên chất lượng gốc", ["-c:a", "flac"], "flac", "audio/flac"),
+    "wav": ("WAV", "Lossless không nén, file rất nặng", ["-c:a", "pcm_s16le"], "wav", "audio/wav"),
 }
+
+# Thử lần lượt: luồng âm thanh riêng, rồi video có tiếng (một số reel Facebook
+# có luồng âm thanh mà ffprobe không đọc được, khi đó lấy tiếng từ video).
+AUDIO_FORMATS = ["ba/b", "bv*+ba/b"]
+
+
+def _audio_codec(path: str) -> str:
+    p = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name",
+                        "-of", "default=nw=1:nk=1", path], capture_output=True, text=True, timeout=60)
+    return p.stdout.strip().splitlines()[0] if p.returncode == 0 and p.stdout.strip() else ""
+
+
+def _to_audio(src: str, q: str, dst_base: str) -> str:
+    """Tách tiếng từ file đã tải. Trả về đường dẫn file kết quả, hoặc "" nếu file không có tiếng."""
+    codec = _audio_codec(src)
+    if not codec:
+        return ""
+    _, _, ff, ext, _ = AUDIO[q]
+    if ff is None:  # M4A: giữ nguyên AAC gốc, chỉ chuyển nếu nguồn là mã khác (vd. Opus)
+        ff = ["-c:a", "copy"] if codec in ("aac", "alac") else ["-c:a", "aac", "-b:a", "256k"]
+    dst = f"{dst_base}.{ext}"
+    p = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", src, "-vn", "-map", "0:a:0", *ff, dst],
+                       capture_output=True, text=True, timeout=600)
+    if p.returncode != 0 or not os.path.exists(dst) or os.path.getsize(dst) == 0:
+        print("FFMPEG ERROR", q, codec, p.stderr[-400:], flush=True)
+        return ""
+    return dst
 
 
 def audio_options(url: str) -> list:
-    return [{"tag": tag, "label": tag, "note": note, "audio": True, "path": f"/download?q={q}&url={quote(url, safe='')}"} for q, (tag, note, _) in AUDIO.items()]
+    return [{"tag": tag, "label": tag, "note": note, "audio": True, "path": f"/download?q={q}&url={quote(url, safe='')}"} for q, (tag, note, *_) in AUDIO.items()]
 
 
 def safe_name(s: str) -> str:
@@ -287,17 +315,50 @@ def download(request: Request, url: str = Query(...), q: str = Query("720")):
         _slots.release()
 
 
+def _download_audio(url: str, q: str, site: str, tmp: str, out: str):
+    err = ""
+    for fmt in AUDIO_FORMATS:
+        for f in os.listdir(tmp):
+            os.remove(os.path.join(tmp, f))
+        cmd = ["yt-dlp", *cookie_args(), "--no-playlist", "--playlist-items", "1", "--match-filter", f"duration<=?{MAX_SECONDS}",
+               "-o", out, "-f", fmt, "--merge-output-format", "mp4", url]
+        try:
+            p = subprocess.run(cmd, timeout=900, capture_output=True, text=True)
+        except subprocess.TimeoutExpired:
+            shutil.rmtree(tmp, ignore_errors=True)
+            return error_page("Tải quá lâu, hãy thử lại sau.", 504)
+        if p.returncode != 0:
+            err = p.stderr
+            print("DL ERROR", url, q, fmt, err[-800:], flush=True)
+            continue
+        files = [f for f in os.listdir(tmp) if not f.endswith((".part", ".ytdl"))]
+        if not files:
+            continue
+        src = os.path.join(tmp, files[0])
+        base = os.path.splitext(files[0])[0]
+        dst = _to_audio(src, q, os.path.join(tmp, "out_" + str(abs(hash(base)))))
+        if dst:
+            _, _, _, ext, mime = AUDIO[q]
+            return FileResponse(dst, filename=safe_name(base) + "." + ext, media_type=mime,
+                                background=BackgroundTask(shutil.rmtree, tmp, ignore_errors=True))
+        print("NO AUDIO", url, q, fmt, flush=True)
+    shutil.rmtree(tmp, ignore_errors=True)
+    if err and site in FB_DOMAINS:
+        return error_page(_fb_error(err))
+    return error_page("Không tách được âm thanh từ video này (có thể video không có tiếng).", 422)
+
+
 def _download(url: str, q: str, site: str):
     tmp = tempfile.mkdtemp(prefix="tn_")
     out = os.path.join(tmp, "%(title).60s.%(ext)s")
     if q in AUDIO:
-        args = list(AUDIO[q][2])
-    elif q.isdigit() and int(q) in HEIGHTS:
+        return _download_audio(url, q, site, tmp, out)
+    if q.isdigit() and int(q) in HEIGHTS:
         h = int(q)
         args = ["-f", f"bv*[height<={h}]+ba/b[height<={h}]/b", "--merge-output-format", "mp4", "-S", "vcodec:h264,acodec:m4a"]
     else:
         args = ["-f", "bv*+ba/b", "--merge-output-format", "mp4"]
-    cmd = ["yt-dlp", *cookie_args(), "--no-playlist", "--playlist-items", "1", "--match-filter", f"duration<={MAX_SECONDS}", "-o", out, *args, url]
+    cmd = ["yt-dlp", *cookie_args(), "--no-playlist", "--playlist-items", "1", "--match-filter", f"duration<=?{MAX_SECONDS}", "-o", out, *args, url]
     try:
         p = subprocess.run(cmd, timeout=900, capture_output=True, text=True)
         if p.returncode != 0:
