@@ -6,7 +6,10 @@ Cần:   yt-dlp, ffmpeg, Deno (yt-dlp cần Deno để tải YouTube từ bản 
 API:
   GET /info?url=...                -> tiêu đề, ảnh bìa, lượt xem, danh sách chất lượng
   GET /download?url=...&q=720      -> tải video MP4 tối đa 720p (q = 1080, 720, 480, 360)
-  GET /download?url=...&q=mp3      -> chỉ âm thanh MP3
+  GET /download?url=...&q=mp3      -> chỉ âm thanh MP3 320kbps
+  GET /download?url=...&q=m4a      -> âm thanh gốc (không chuyển đổi, giữ nguyên chất lượng)
+  GET /download?url=...&q=flac     -> âm thanh FLAC (lossless, không mất thêm chất lượng)
+  GET /download?url=...&q=wav      -> âm thanh WAV (lossless, không nén)
 """
 import html
 import os
@@ -196,6 +199,19 @@ def error_page(text: str, status: int = 422) -> HTMLResponse:
     )
 
 
+AUDIO = {
+    # q: (nhãn, ghi chú, tham số yt-dlp)
+    "mp3": ("MP3", "Nhạc MP3 320kbps, nghe được mọi nơi", ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "320K"]),
+    "m4a": ("M4A gốc", "Âm thanh gốc, không chuyển đổi", ["-f", "ba[ext=m4a]/ba[acodec^=mp4a]/ba/b", "-x", "--audio-format", "m4a"]),
+    "flac": ("FLAC", "Lossless, giữ nguyên chất lượng gốc", ["-f", "ba/b", "-x", "--audio-format", "flac"]),
+    "wav": ("WAV", "Lossless không nén, file rất nặng", ["-f", "ba/b", "-x", "--audio-format", "wav"]),
+}
+
+
+def audio_options(url: str) -> list:
+    return [{"tag": tag, "label": tag, "note": note, "audio": True, "path": f"/download?q={q}&url={quote(url, safe='')}"} for q, (tag, note, _) in AUDIO.items()]
+
+
 def safe_name(s: str) -> str:
     s = re.sub(r"[^\w\-]+", "_", s, flags=re.UNICODE).strip("_")
     return (s or "video")[:60]
@@ -241,7 +257,7 @@ def info(request: Request, url: str = Query(...)):
         first = False
     if not options:
         options.append({"tag": "MP4", "label": "Video MP4", "note": "Chất lượng tốt nhất có sẵn", "path": f"/download?q=best&url={quote(url, safe='')}", "main": True})
-    options.append({"tag": "MP3", "label": "Chỉ âm thanh", "note": "Tách tiếng thành file MP3", "path": f"/download?q=mp3&url={quote(url, safe='')}"})
+    options += audio_options(url)
 
     return {
         "ok": True,
@@ -274,8 +290,8 @@ def download(request: Request, url: str = Query(...), q: str = Query("720")):
 def _download(url: str, q: str, site: str):
     tmp = tempfile.mkdtemp(prefix="tn_")
     out = os.path.join(tmp, "%(title).60s.%(ext)s")
-    if q == "mp3":
-        args = ["-f", "ba/b", "-x", "--audio-format", "mp3"]
+    if q in AUDIO:
+        args = list(AUDIO[q][2])
     elif q.isdigit() and int(q) in HEIGHTS:
         h = int(q)
         args = ["-f", f"bv*[height<={h}]+ba/b[height<={h}]/b", "--merge-output-format", "mp4", "-S", "vcodec:h264,acodec:m4a"]
