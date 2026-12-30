@@ -6,12 +6,15 @@ Cần:   yt-dlp, ffmpeg, Deno (yt-dlp cần Deno để tải YouTube từ bản 
 API:
   GET /info?url=...                -> tiêu đề, ảnh bìa, lượt xem, danh sách chất lượng
   GET /download?url=...&q=720      -> tải video MP4 tối đa 720p (q = 1080, 720, 480, 360)
+  GET /download?url=...&q=goc      -> video chất lượng gốc (độ phân giải cao nhất nền tảng cung cấp)
   GET /download?url=...&q=mp3      -> chỉ âm thanh MP3 320kbps
   GET /download?url=...&q=m4a      -> âm thanh gốc (không chuyển đổi, giữ nguyên chất lượng)
   GET /download?url=...&q=flac     -> âm thanh FLAC (lossless, không mất thêm chất lượng)
   GET /download?url=...&q=wav      -> âm thanh WAV (lossless, không nén)
 """
+import base64
 import html
+import json
 import os
 import re
 import shutil
@@ -189,6 +192,189 @@ def extract(url: str) -> dict:
     raise last
 
 
+# Nhớ kết quả đọc link vài phút: bấm tải là dùng luôn link video đã có, không phải đọc lại trang Facebook.
+CACHE_SECONDS = 20 * 60
+CACHE_MAX = 60
+_cache: dict[str, tuple[float, dict]] = {}
+_cache_lock = threading.Lock()
+_KEEP = ("title", "uploader", "channel", "uploader_id", "thumbnail", "duration", "view_count", "like_count", "comment_count", "webpage_url", "url")
+_KEEP_FMT = ("format_id", "url", "ext", "protocol", "width", "height", "vcodec", "acodec", "tbr", "vbr", "abr", "filesize", "filesize_approx")
+
+
+def cache_get(url: str) -> dict | None:
+    with _cache_lock:
+        hit = _cache.get(url)
+        if hit and time.time() - hit[0] < CACHE_SECONDS:
+            return hit[1]
+        _cache.pop(url, None)
+    return None
+
+
+def cache_put(urls: set, d: dict) -> dict:
+    # Chỉ giữ các trường cần dùng, máy chủ Free chỉ có 512 MB RAM.
+    slim = {k: d.get(k) for k in _KEEP}
+    slim["formats"] = [{k: f.get(k) for k in _KEEP_FMT} for f in d.get("formats") or []]
+    with _cache_lock:
+        for u in urls:
+            _cache.pop(u, None)
+            _cache[u] = (time.time(), slim)
+        while len(_cache) > CACHE_MAX:
+            _cache.pop(next(iter(_cache)))
+    return slim
+
+
+def cache_drop(url: str) -> None:
+    with _cache_lock:
+        _cache.pop(url, None)
+
+
+def extract_fb(url: str) -> dict:
+    d = cache_get(url)
+    if d:
+        return d
+    d = extract(url)
+    keys = {url}
+    if str(d.get("webpage_url") or "").startswith("http"):
+        keys.add(_clean_fb(d["webpage_url"]))
+    return cache_put(keys, d)
+
+
+def _short_side(f: dict) -> int:
+    """Độ phân giải theo cạnh ngắn: video dọc 1080x1920 là 1080p, không phải 1920p."""
+    return min(f.get("width") or 0, f.get("height") or 0) or f.get("height") or 0
+
+
+def _is_file(f: dict) -> bool:
+    return str(f.get("url") or "").startswith("https://") and (f.get("protocol") or "https") in ("https", "http_dash_segments") and f.get("ext") != "mpd"
+
+
+def fb_videos(d: dict) -> list:
+    """Luồng hình tốt nhất ở mỗi độ phân giải, nét nhất đứng đầu. Cùng độ phân giải thì ưu tiên H.264 vì máy nào cũng mở được."""
+    best: dict[int, dict] = {}
+    rank = lambda f: (str(f.get("vcodec")).startswith("avc"), f.get("tbr") or f.get("vbr") or 0)
+    for f in d.get("formats") or []:
+        h = _short_side(f)
+        if not h or f.get("vcodec") in (None, "none") or not _is_file(f):
+            continue
+        if h not in best or rank(f) > rank(best[h]):
+            best[h] = f
+    return [best[h] for h in sorted(best, reverse=True)]
+
+
+def fb_audio(d: dict) -> dict | None:
+    a = [f for f in d.get("formats") or [] if f.get("vcodec") == "none" and f.get("acodec") not in (None, "none") and _is_file(f)]
+    return max(a, key=lambda f: f.get("abr") or f.get("tbr") or 0) if a else None
+
+
+def fb_progressive(d: dict) -> dict | None:
+    """File có sẵn cả hình lẫn tiếng: xem trước được ngay, tải thẳng không cần ghép."""
+    fs = {f.get("format_id"): f for f in d.get("formats") or [] if f.get("format_id") in ("hd", "sd") and _is_file(f)}
+    return fs.get("hd") or fs.get("sd")
+
+
+def _progressive_height(url: str) -> int:
+    """Facebook ghi độ phân giải của file trong tham số efg (JSON mã hoá base64)."""
+    try:
+        efg = parse_qs(urlparse(url).query).get("efg", [""])[0]
+        tag = json.loads(base64.urlsafe_b64decode(efg + "=" * (-len(efg) % 4))).get("vencode_tag", "")
+        m = re.search(r"(\d{3,4})p(?![a-z])", tag) or re.search(r"\.C3\.(\d{3,4})\.", tag)
+        return int(m.group(1)) if m else 0
+    except Exception:
+        return 0
+
+
+def _size(d: dict, *fs) -> int | None:
+    total = 0
+    for f in fs:
+        if not f:
+            continue
+        n = f.get("filesize") or f.get("filesize_approx") or (f.get("tbr") or 0) * 125 * (d.get("duration") or 0)
+        if not n:
+            return None
+        total += n
+    return int(total) or None
+
+
+def fb_options(d: dict, url: str) -> list:
+    out, audio, enc = [], fb_audio(d), quote(url, safe="")
+    for i, f in enumerate(fb_videos(d)[:5]):
+        h = _short_side(f)
+        out.append({
+            "tag": f"Gốc {h}p" if i == 0 else f"{h}p",
+            "label": f"Chất lượng gốc {h}p" if i == 0 else f"{h}p",
+            "note": "Nét nhất Facebook cung cấp, không nén lại" if i == 0 else "Nhẹ hơn bản gốc",
+            "path": f"/download?q={'goc' if i == 0 else h}&url={enc}", "main": i == 0, "video": True, "size": _size(d, f, audio)})
+    return out
+
+
+def _fetch(pairs: list) -> bool:
+    """Tải các file cùng lúc bằng curl. pairs: [(link, đường dẫn)]."""
+    ps = [subprocess.Popen(["curl", "-sSfL", "--proto", "=https", "--proto-redir", "=https", "--retry", "2", "--connect-timeout", "10",
+                            "--speed-limit", "10000", "--speed-time", "30", "-A", UA, "-o", path, "--url", u], stderr=subprocess.PIPE, text=True) for u, path in pairs]
+    ok = True
+    for p in ps:
+        try:
+            err = p.communicate(timeout=600)[1]
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate()
+            ok = False
+            continue
+        if p.returncode:
+            print("FETCH ERROR", (err or "")[-300:], flush=True)
+            ok = False
+    return ok and all(os.path.exists(x) and os.path.getsize(x) for _, x in pairs)
+
+
+def _fb_fast(url: str, q: str):
+    """Đường nhanh cho Facebook: dùng link đã đọc, tải hình và tiếng song song rồi ghép, không mã hoá lại.
+    Trả về None nếu không dùng được, khi đó chuyển sang cách cũ (yt-dlp)."""
+    d = extract_fb(url)
+    if (d.get("duration") or 0) > MAX_SECONDS:
+        return None
+    audio, base = fb_audio(d), safe_name(d.get("title") or "facebook")
+    tmp = tempfile.mkdtemp(prefix="tn_")
+    done = False
+    try:
+        v, a = os.path.join(tmp, "v.mp4"), os.path.join(tmp, "a.mp4")
+        if q in AUDIO:
+            if not audio or not _fetch([(audio["url"], a)]):
+                return None
+            dst, mime = _to_audio(a, q, os.path.join(tmp, "out")), AUDIO[q][4]
+            name = base + "." + AUDIO[q][3]
+        else:
+            vids = fb_videos(d)
+            if q.isdigit():
+                vids = [f for f in vids if _short_side(f) <= int(q)] or vids[-1:]
+            if not vids:
+                return None
+            f = vids[0]
+            split = f.get("acodec") in (None, "none")
+            if split and not audio and fb_progressive(d):
+                return None  # không rõ luồng tiếng, để yt-dlp xử lý
+            pairs = [(f["url"], v)] + ([(audio["url"], a)] if split and audio else [])
+            if not _fetch(pairs):
+                return None
+            dst, mime = os.path.join(tmp, "out.mp4"), "video/mp4"
+            maps = ["-i", a, "-map", "0:v:0", "-map", "1:a:0"] if len(pairs) == 2 else ["-map", "0:v:0", "-map", "0:a:0?"]
+            p = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", v, *maps, "-c", "copy", "-movflags", "+faststart", dst],
+                               capture_output=True, text=True, timeout=300)
+            if p.returncode:
+                print("MUX ERROR", p.stderr[-400:], flush=True)
+                return None
+            name = f"{base}_{_short_side(f)}p.mp4"
+        if not dst or not os.path.exists(dst) or not os.path.getsize(dst):
+            return None
+        for x in (v, a):
+            if os.path.exists(x):
+                os.remove(x)
+        done = True
+        return FileResponse(dst, filename=name, media_type=mime, background=BackgroundTask(shutil.rmtree, tmp, ignore_errors=True))
+    finally:
+        if not done:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 def error_page(text: str, status: int = 422) -> HTMLResponse:
     return HTMLResponse(
         "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
@@ -257,7 +443,7 @@ def info(request: Request, url: str = Query(...)):
     site = check_url(url)
     url = normalize(url)
     try:
-        d = extract(url)
+        d = extract_fb(url) if site in FB_DOMAINS else extract(url)
     except Exception as e:
         msg = str(e)
         print("INFO ERROR", url, msg[:500], flush=True)
@@ -271,12 +457,15 @@ def info(request: Request, url: str = Query(...)):
     # Dùng link riêng của video (bài viết nhiều video, link rút gọn) cho bước tải.
     if str(d.get("webpage_url") or "").startswith("http"):
         url = d["webpage_url"]
+        if site in FB_DOMAINS:
+            url = _clean_fb(url)
 
+    fb = fb_options(d, url) if site in FB_DOMAINS else []
     heights = sorted({f.get("height") for f in d.get("formats") or [] if f.get("vcodec") not in (None, "none") and f.get("height")}, reverse=True)
     top = heights[0] if heights else 0
-    options = []
+    options = fb
     first = True
-    for h in HEIGHTS:
+    for h in [] if fb else HEIGHTS:
         if top and h > top:
             continue
         label = {1080: "Full HD 1080p", 720: "HD 720p", 480: "480p", 360: "360p"}[h]
@@ -286,8 +475,14 @@ def info(request: Request, url: str = Query(...)):
     if not options:
         options.append({"tag": "MP4", "label": "Video MP4", "note": "Chất lượng tốt nhất có sẵn", "path": f"/download?q=best&url={quote(url, safe='')}", "main": True})
     options += audio_options(url)
+    extra = {}
+    prog = fb_progressive(d) if site in FB_DOMAINS else None
+    if prog:
+        # Link thẳng tới máy chủ Facebook: xem trước ngay trên trang, không tốn băng thông máy chủ này.
+        extra = {"preview": prog["url"], "fast": {"url": prog["url"], "height": _progressive_height(prog["url"]), "file": safe_name(d.get("title") or "facebook") + ".mp4"}}
 
     return {
+        **extra,
         "ok": True,
         "title": d.get("title") or "",
         "author": d.get("uploader") or d.get("channel") or "",
@@ -310,6 +505,15 @@ def download(request: Request, url: str = Query(...), q: str = Query("720")):
     if not _slots.acquire(timeout=120):
         return error_page("Máy chủ đang bận tải video khác. Bạn đợi khoảng 1 phút rồi bấm tải lại nhé.", 503)
     try:
+        if site in FB_DOMAINS:
+            r = None
+            try:
+                r = _fb_fast(url, q)
+            except Exception as e:
+                print("FB FAST ERROR", url, q, str(e)[:300], flush=True)
+            if r:
+                return r
+            cache_drop(url)  # link có thể đã hết hạn
         return _download(url, q, site)
     finally:
         _slots.release()
@@ -353,11 +557,12 @@ def _download(url: str, q: str, site: str):
     out = os.path.join(tmp, "%(title).60s.%(ext)s")
     if q in AUDIO:
         return _download_audio(url, q, site, tmp, out)
-    if q.isdigit() and int(q) in HEIGHTS:
+    if q.isdigit() and 100 <= int(q) <= 4320:
         h = int(q)
-        args = ["-f", f"bv*[height<={h}]+ba/b[height<={h}]/b", "--merge-output-format", "mp4", "-S", "vcodec:h264,acodec:m4a"]
+        # res của yt-dlp tính theo cạnh ngắn, nên video dọc cũng lấy đúng 1080p.
+        args = ["-f", "bv*+ba/b", "--merge-output-format", "mp4", "-S", f"res:{h},vcodec:h264,acodec:m4a"]
     else:
-        args = ["-f", "bv*+ba/b", "--merge-output-format", "mp4"]
+        args = ["-f", "bv*+ba/b", "--merge-output-format", "mp4", "-S", "res,vcodec:h264,acodec:m4a"]
     cmd = ["yt-dlp", *cookie_args(), "--no-playlist", "--playlist-items", "1", "--match-filter", f"duration<=?{MAX_SECONDS}", "-o", out, *args, url]
     try:
         p = subprocess.run(cmd, timeout=900, capture_output=True, text=True)
