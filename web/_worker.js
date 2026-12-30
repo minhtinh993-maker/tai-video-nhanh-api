@@ -1,6 +1,6 @@
 // TảiNhanh demo: dán link TikTok, Facebook, YouTube -> chọn chất lượng -> tải về.
 // Chạy trên Cloudflare Workers (gói Free).
-// - TikTok: dùng API công khai của tikwm.com, không cần máy chủ riêng.
+// - TikTok: thử tikwm.com và trang TikTok cùng lúc; cả hai lỗi thì dùng máy chủ tải yt-dlp.
 // - Facebook, YouTube: chuyển tiếp sang máy chủ tải yt-dlp (thư mục api/).
 //   Khai báo địa chỉ máy chủ trong biến môi trường BACKEND_URL của Worker,
 //   ví dụ https://api.ten-mien-cua-ban.com (không có dấu / ở cuối).
@@ -21,6 +21,7 @@ const ALLOWED_HOST_SUFFIXES = [
   "ibytedtos.com",
   "muscdn.com",
   "tiktok.com",
+  "fbcdn.net", // video Facebook có sẵn hình và tiếng
 ];
 
 export default {
@@ -39,8 +40,16 @@ export default {
       }
       return json({ ok: true });
     }
-    if (url.pathname === "/api/tiktok") return handleInfo(url);
-    if (url.pathname === "/api/download") return handleDownload(url, request);
+    if (url.pathname === "/api/tikwm-format" && request.method === "POST") {
+      // Trình duyệt gửi dữ liệu tikwm lấy được, trả về đúng dạng trang đang dùng.
+      try {
+        const d = await request.json();
+        if (!d || !/^\d+$/.test(String(d.id))) throw 0;
+        return json(withAudio(tikwmResult(d), "https://www.tiktok.com/@" + ((d.author && d.author.unique_id) || "_") + "/video/" + d.id, env || {}));
+      } catch { return json({ ok: false, error: "Dữ liệu không hợp lệ." }, 400); }
+    }
+    if (url.pathname === "/api/tiktok") return handleInfo(url, env || {});
+    if (url.pathname === "/api/download") return handleDownload(url, request, env || {});
     if (url.pathname === "/cong-cu" || url.pathname === "/cong-cu/") return new Response(TOOLS_PAGE, {
       headers: { "content-type": "text/html; charset=utf-8" },
     });
@@ -76,6 +85,20 @@ function detect(s) {
   return null;
 }
 
+// Nhạc lossless (FLAC, WAV) và âm thanh gốc M4A: máy chủ tải chuyển đổi.
+function withAudio(d, link, env) {
+  d.platform = "tiktok";
+  const base = (env.BACKEND_URL || DEFAULT_BACKEND).replace(/\/+$/, "");
+  const enc = encodeURIComponent(link);
+  // Kết quả từ máy chủ tải đã có sẵn các mục này.
+  if (base && d.source !== "backend") d.options = (d.options || []).concat([
+    { tag: "M4A gốc", label: "M4A gốc", note: "Âm thanh gốc, không chuyển đổi", audio: true, direct: base + "/download?q=m4a&url=" + enc },
+    { tag: "FLAC", label: "FLAC", note: "Lossless, giữ nguyên chất lượng gốc", audio: true, direct: base + "/download?q=flac&url=" + enc },
+    { tag: "WAV", label: "WAV", note: "Lossless không nén, file rất nặng", audio: true, direct: base + "/download?q=wav&url=" + enc },
+  ]);
+  return d;
+}
+
 async function handleAny(url, env) {
   const link = (url.searchParams.get("url") || "").trim();
   const platform = detect(link);
@@ -83,9 +106,9 @@ async function handleAny(url, env) {
     return json({ ok: false, error: "Chỉ hỗ trợ TikTok, Facebook, YouTube." }, 400);
   }
   if (platform === "tiktok") {
-    const r = await handleInfo(url);
+    const r = await handleInfo(url, env);
     const d = await r.json();
-    if (d.ok) d.platform = "tiktok";
+    if (d.ok) withAudio(d, link, env);
     return json(d, r.status);
   }
   const base = (env.BACKEND_URL || DEFAULT_BACKEND).replace(/\/+$/, "");
@@ -108,6 +131,15 @@ async function handleAny(url, env) {
       d.platform = platform;
       // Link tải trỏ thẳng về máy chủ tải: video không đi qua Worker.
       d.options = (d.options || []).map((o) => ({ ...o, direct: base + o.path }));
+      if (platform === "facebook") {
+        // Xem trước bằng link của Facebook; không có thì dùng bản nhẹ từ máy chủ tải.
+        const low = d.options.filter((o) => o.video).pop();
+        const pv = d.preview || (low && low.direct);
+        d.options = d.options.map((o) => !o.video ? o : o.fast
+          // File có sẵn hình và tiếng: tải thẳng từ Facebook qua Cloudflare, lỗi thì chuyển về máy chủ tải.
+          ? { tag: o.tag, label: o.label, note: o.note, main: o.main, size: o.size, codec: o.codec, video: true, preview: pv, url: o.fast, file: o.file, back: o.path }
+          : { ...o, preview: pv });
+      }
     }
     return json(d, r.status);
   } catch {
@@ -195,7 +227,30 @@ async function fromTikTokPage(link) {
   };
 }
 
-async function handleInfo(url) {
+// Nguồn thứ ba: máy chủ tải (yt-dlp), không dùng lượt miễn phí của tikwm.
+async function fromBackend(link, env) {
+  const base = (env.BACKEND_URL || DEFAULT_BACKEND).replace(/\/+$/, "");
+  if (!base) return { err: "chưa có máy chủ tải" };
+  let err = "máy chủ tải đang bận";
+  for (let i = 0; i < 2; i++) {
+    if (i) await sleep(2000);
+    try {
+      const r = await fetch(base + "/info?url=" + encodeURIComponent(link), {
+        headers: env.BACKEND_KEY ? { "x-api-key": env.BACKEND_KEY } : {},
+        signal: AbortSignal.timeout(60000),
+      });
+      const d = await r.json();
+      if (d.ok) return { out: { ...d, source: "backend", options: (d.options || []).map((o) => ({ ...o, video: !o.audio, direct: base + o.path })) } };
+      err = d.error || "HTTP " + r.status;
+      if (r.status < 500) break;
+    } catch (e) {
+      if (e && e.name === "TimeoutError") break;
+    }
+  }
+  return { err };
+}
+
+async function handleInfo(url, env) {
   const raw = (url.searchParams.get("url") || "").trim();
   if (!isTikTokLink(raw)) {
     return json({ ok: false, error: "Link TikTok không hợp lệ." }, 400);
@@ -215,12 +270,23 @@ async function handleInfo(url) {
 
   // Chạy song song hai nguồn, nguồn nào xong trước thì dùng.
   let errs = [];
-  const tw = fromTikwm(link).then((t) => t.d ? tikwmResult(t.d) : Promise.reject(t.err));
-  const pg = fromTikTokPage(link).catch(() => ({ err: "TikTok: kết nối lỗi" })).then((p) => p.out ? p.out : Promise.reject(p.err));
+  const skip = url.searchParams.get("backend") === "1"; // hai nguồn đầu vừa lỗi xong
+  const tw = skip ? Promise.reject("") : fromTikwm(link).then((t) => t.d ? tikwmResult(t.d) : Promise.reject(t.err));
+  const pg = skip ? Promise.reject("") : fromTikTokPage(link).catch(() => ({ err: "TikTok: kết nối lỗi" })).then((p) => p.out ? p.out : Promise.reject(p.err));
   let out = null;
   try { out = await Promise.any([tw, pg]); }
   catch (e) { errs = (e.errors || []).map(String); }
-  if (!out) return json({ ok: false, error: friendly(errs[0] || "", errs[1] || "") }, 422);
+  // Hai nguồn đầu cùng lỗi: báo trình duyệt tự hỏi tikwm bằng lượt riêng của người dùng,
+  // nếu vẫn không được thì trang gọi lại với backend=1 để dùng máy chủ tải.
+  if (!out && url.searchParams.get("client") === "1") return json({ ok: false, retry: "client", link, error: friendly(errs[0] || "", errs[1] || "") });
+  if (!out) {
+    const be = await fromBackend(link, env);
+    if (be.out) out = be.out;
+    else {
+      console.log("TIKTOK FAIL", link, errs.join(" | "), be.err);
+      return json({ ok: false, error: friendly(errs[0] || "", errs[1] || "") }, 422);
+    }
+  }
 
   const resp = json(out);
   resp.headers.set("cache-control", "public, max-age=600");
@@ -229,7 +295,7 @@ async function handleInfo(url) {
   return resp;
 }
 
-function friendly(a, b) { const s = (a + " " + b).toLowerCase(); if (/violation|unavailable|not available|url parsing/.test(s)) return "Video này bị TikTok chặn hoặc giới hạn khu vực, không tải được."; if (/private/.test(s)) return "Video ở chế độ riêng tư, không tải được."; if (/delete|removed|not exist/.test(s)) return "Video đã bị xoá."; return "Không lấy được video, thử lại sau. (" + a + "; " + b + ")"; } function tikwmResult(d) {
+function friendly(a, b) { const s = (a + " " + b).toLowerCase(); if (/violation|unavailable|not available|url parsing/.test(s)) return "Video này bị TikTok chặn hoặc giới hạn khu vực, không tải được."; if (/private/.test(s)) return "Video ở chế độ riêng tư, không tải được."; if (/delete|removed|not exist/.test(s)) return "Video đã bị xoá."; return "TikTok đang chặn hoặc quá tải, chưa lấy được video. Bạn thử lại sau ít phút nhé."; } function tikwmResult(d) {
   const name = (d.author && d.author.unique_id ? d.author.unique_id + "_" : "") + d.id;
   const options = [];
   if (d.hdplay) options.push({ tag: "HD", label: "Video HD không logo", note: "Chất lượng gốc, nét nhất", url: abs(d.hdplay), file: name + "_hd.mp4", size: d.hd_size, main: true, video: true });
@@ -249,9 +315,9 @@ function friendly(a, b) { const s = (a + " " + b).toLowerCase(); if (/violation|
   };
 }
 
-async function handleDownload(url, request) {
+async function handleDownload(url, request, env) {
   const target = url.searchParams.get("u") || "";
-  const file = (url.searchParams.get("f") || "tiktok.mp4").replace(/[^\w.\-]/g, "_");
+  const file = (url.searchParams.get("f") || "tiktok.mp4").replace(/[^\p{L}\p{N}_.\-]/gu, "_");
   let host;
   try {
     host = new URL(target).hostname;
@@ -261,12 +327,15 @@ async function handleDownload(url, request) {
   if (!ALLOWED_HOST_SUFFIXES.some((s) => host === s || host.endsWith("." + s))) {
     return new Response("Tên miền không được phép", { status: 403 });
   }
-  const h = { "user-agent": UA, referer: "https://www.tiktok.com/" };
+  const h = { "user-agent": UA, referer: host.endsWith("fbcdn.net") ? "https://www.facebook.com/" : "https://www.tiktok.com/" };
   const ck = url.searchParams.get("c");
   if (ck && /^[\w=;\s%.+\/\-]+$/.test(ck)) h.cookie = ck;
   const range = request.headers.get("range");
   if (range) h.range = range; // cho phép tua video khi xem trực tiếp
-  const upstream = await fetch(target, { headers: h });
+  let upstream;
+  try { upstream = await fetch(target, { headers: h }); } catch { upstream = new Response(null, { status: 502 }); }
+  const back = url.searchParams.get("b") || "";
+  if (!upstream.ok && back.startsWith("/download?")) return Response.redirect((env.BACKEND_URL || DEFAULT_BACKEND).replace(/\/+$/, "") + back, 302);
   if (!upstream.ok) return new Response("Không tải được file (" + upstream.status + ")", { status: 502 });
   const headers = new Headers();
   headers.set("content-type", upstream.headers.get("content-type") || "application/octet-stream");
@@ -274,7 +343,7 @@ async function handleDownload(url, request) {
     const v = upstream.headers.get(k);
     if (v) headers.set(k, v);
   }
-  headers.set("content-disposition", (url.searchParams.get("inline") ? "inline" : "attachment") + '; filename="' + file + '"');
+  headers.set("content-disposition", (url.searchParams.get("inline") ? "inline" : "attachment") + '; filename="' + file.replace(/[^\w.\-]/g, "_") + "\"; filename*=UTF-8''" + encodeURIComponent(file));
   // Trả luồng dữ liệu thẳng về trình duyệt, Worker không giữ cả file trong bộ nhớ.
   return new Response(upstream.body, { status: upstream.status, headers });
 }
@@ -463,7 +532,7 @@ $("paste").addEventListener("click", async () => {
   catch (e) { u.focus(); say("Bấm giữ vào ô để dán."); }
 });
 
-const href = (o) => o.direct || "/api/download?u=" + encodeURIComponent(o.url) + "&f=" + encodeURIComponent(o.file) + (o.ck ? "&c=" + encodeURIComponent(o.ck) : "");
+const href = (o) => o.direct || "/api/download?u=" + encodeURIComponent(o.url) + "&f=" + encodeURIComponent(o.file) + (o.ck ? "&c=" + encodeURIComponent(o.ck) : "") + (o.back ? "&b=" + encodeURIComponent(o.back) : "");
 function render(d) {
   const s = d.stats || {}, opts = d.options || [];
   const sub = [d.author, d.duration ? time(d.duration) : "", s.views != null ? cnum(s.views) + " lượt xem" : "", s.likes != null ? cnum(s.likes) + " tim" : ""].filter(Boolean);
@@ -471,24 +540,48 @@ function render(d) {
   const sel = Math.max(0, opts.findIndex((o) => o.main));
   const vids = opts.filter((o) => o.video);
   const pv = (o) => (o && o.video ? o : vids[0]);
-  const src = (o) => o ? href(o) + (o.direct ? "" : "&inline=1") : "";
+  const src = (o) => o ? o.preview || href(o) + (o.direct ? "" : "&inline=1") : "";
   out.innerHTML = '<div class="res">' +
     (vids.length ? '<video class="player' + wide + '" id="pl" controls playsinline preload="metadata" poster="' + esc(d.cover || "") + '" src="' + esc(src(pv(opts[sel]))) + '"></video>' : '') +
     '<div class="top">' + (vids.length ? '' : '<div class="th' + wide + '" style="background-image:url(&quot;' + esc(d.cover || "") + '&quot;)"></div>') +
     '<div><p class="tt">' + esc(d.title || "Video") + '</p><div class="sub">' + sub.map((x) => "<span>" + esc(x) + "</span>").join("") + '</div></div></div>' +
     '<div class="qs" role="group" aria-label="Chất lượng">' + opts.map((o, i) =>
       '<button class="q" type="button" data-i="' + i + '" aria-pressed="' + (i === sel) + '">' + esc(o.tag) + (o.size ? " <small>" + mb(o.size) + "</small>" : "") + '</button>').join("") + '</div>' +
-    '<a class="dl" id="dl" href="' + esc(href(opts[sel] || {})) + '"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 20h14"/></svg><span id="dlt">Tải xuống</span></a></div>';
+    '<a class="dl" id="dl" href="' + esc(href(opts[sel] || {})) + '"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 20h14"/></svg><span id="dlt">Tải xuống</span></a><p class="safe" id="hint" hidden></p></div>';
+  const hint = (o) => { const alt = opts.find((x) => x.video && x.codec === "avc1"), h = $("hint"); h.hidden = !(o && o.codec && o.codec !== "avc1"); h.textContent = "Bản này dùng mã nén mới, máy cũ có thể không mở được." + (alt ? " Nếu không xem được, chọn " + alt.tag + "." : ""); };
+  hint(opts[sel]);
+  const pl0 = $("pl");
+  if (pl0 && d.platform === "facebook") {
+    // Khung hình theo đúng video: dọc như Reels hoặc ngang.
+    pl0.addEventListener("loadedmetadata", () => { if (pl0.videoWidth) pl0.classList.toggle("w", pl0.videoWidth >= pl0.videoHeight); });
+    // Trình duyệt không mở thẳng được link Facebook thì xem qua trang này.
+    const alt = opts.filter((o) => o.url && o.preview).flatMap((o) => [o.url, href(o) + "&inline=1"]);
+    const tried = [pl0.getAttribute("src")];
+    pl0.addEventListener("error", () => { const n = alt.find((x) => !tried.includes(x)); if (n) { tried.push(n); opts.forEach((o) => { if (o.video) o.preview = n; }); pl0.src = n; } });
+    // Bản gốc phải ghép hình với tiếng nên file bắt đầu tải sau vài giây.
+    $("dl").addEventListener("click", () => { if (!$("dl").href.includes("/api/download")) { const t = $("dlt"); t.textContent = "Đang chuẩn bị file..."; setTimeout(() => { t.textContent = "Tải xuống"; }, 8000); } });
+  }
   out.querySelectorAll(".q").forEach((q) => q.addEventListener("click", () => {
     out.querySelectorAll(".q").forEach((x) => x.setAttribute("aria-pressed", x === q));
     const o = opts[q.dataset.i];
     $("dl").href = href(o);
     const pl = $("pl");
+    $("dlt").textContent = "Tải xuống"; hint(o);
     if (pl && o.video && pl.getAttribute("src") !== src(o)) { const t = pl.currentTime, play = !pl.paused; pl.src = src(o); pl.currentTime = t; if (play) pl.play().catch(() => {}); }
   }));
 }
 
 fetch("/api/wake").catch(() => {});
+// Máy của người dùng tự hỏi tikwm: dùng lượt riêng, không dùng chung với Cloudflare.
+async function viaBrowser(link) {
+  const ac = new AbortController(), to = setTimeout(() => ac.abort(), 10000);
+  try {
+    const j = await (await fetch("https://www.tikwm.com/api/?hd=1&url=" + encodeURIComponent(link), { signal: ac.signal, referrerPolicy: "no-referrer" })).json();
+    if (j.code !== 0 || !j.data) return null;
+    const d = await (await fetch("/api/tikwm-format", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(j.data) })).json();
+    return d.ok ? d : null;
+  } catch (e) { return null; } finally { clearTimeout(to); }
+}
 f.addEventListener("submit", async (e) => {
   e.preventDefault();
   const link = u.value.trim();
@@ -497,9 +590,10 @@ f.addEventListener("submit", async (e) => {
   b.disabled = true; b.innerHTML = '<span class="spin"></span>';
   const slow = setTimeout(() => say("Đang đánh thức máy chủ tải, lần đầu có thể mất khoảng 1 phút..."), 6000);
   try {
-    const r = await fetch("/api/info?url=" + encodeURIComponent(link));
+    const api = "/api/info?url=" + encodeURIComponent(link);
+    let d = await (await fetch(api + "&client=1")).json();
+    if (!d.ok && d.retry === "client") d = await viaBrowser(d.link) || await (await fetch(api + "&backend=1")).json();
     clearTimeout(slow); say("");
-    const d = await r.json();
     if (!d.ok) { say(d.error, true); return; }
     render(d);
   } catch (err) {

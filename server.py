@@ -18,12 +18,14 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import threading
 import time
 import urllib.request
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse, urlunparse
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -198,7 +200,7 @@ CACHE_MAX = 60
 _cache: dict[str, tuple[float, dict]] = {}
 _cache_lock = threading.Lock()
 _KEEP = ("title", "uploader", "channel", "uploader_id", "thumbnail", "duration", "view_count", "like_count", "comment_count", "webpage_url", "url")
-_KEEP_FMT = ("format_id", "url", "ext", "protocol", "width", "height", "vcodec", "acodec", "tbr", "vbr", "abr", "filesize", "filesize_approx")
+_KEEP_FMT = ("format_id", "url", "ext", "protocol", "width", "height", "vcodec", "acodec", "tbr", "vbr", "abr", "filesize", "filesize_approx", "mux")
 
 
 def cache_get(url: str) -> dict | None:
@@ -233,10 +235,47 @@ def extract_fb(url: str) -> dict:
     if d:
         return d
     d = extract(url)
+    ready = [f for f in d.get("formats") or [] if f.get("format_id") in ("hd", "sd") and _is_file(f)]
+    if ready:
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(_probe_ready, ready))
     keys = {url}
     if str(d.get("webpage_url") or "").startswith("http"):
         keys.add(_clean_fb(d["webpage_url"]))
     return cache_put(keys, d)
+
+
+def _probe_ready(f: dict) -> None:
+    """File có sẵn hình và tiếng (hd, sd): Facebook không ghi độ phân giải, nên đọc phần đầu file MP4 để biết."""
+    try:
+        req = urllib.request.Request(f["url"], headers={"user-agent": UA, "range": "bytes=0-262143"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            head = r.read(262144)
+            total = (r.headers.get("content-range") or "").rpartition("/")[2]
+    except Exception as e:
+        print("PROBE ERROR", str(e)[:200], flush=True)
+        return
+    at = moov = head.find(b"moov")
+    if moov < 4:
+        return
+    whole = moov - 4 + struct.unpack(">I", head[moov - 4:moov])[0] <= len(head)
+    # Mã nén ghi ngay sau bảng stsd của từng luồng (avc1, vp09, av01, mp4a...).
+    codecs, i = [], moov
+    while (i := head.find(b"stsd", i + 1)) > 0:
+        codecs.append(head[i + 16:i + 20].decode("latin1"))
+    video = next((c for c in codecs if c in ("avc1", "avc3", "vp09", "av01", "hvc1", "hev1")), "avc1")
+    sound = "mp4a" if "mp4a" in codecs or b"soun" in head else ("none" if whole else "unknown")
+    while (at := head.find(b"tkhd", at + 1)) > 0:
+        size = struct.unpack(">I", head[at - 4:at])[0]
+        end = at - 4 + size
+        if size > 120 or end > len(head):
+            continue
+        w, h = (n >> 16 for n in struct.unpack(">II", head[end - 8:end]))
+        if w and h:
+            f.update(width=w, height=h, mux=True, vcodec=video, acodec=sound)
+            if total.isdigit():
+                f["filesize"] = int(total)
+            return
 
 
 def _short_side(f: dict) -> int:
@@ -249,9 +288,10 @@ def _is_file(f: dict) -> bool:
 
 
 def fb_videos(d: dict) -> list:
-    """Luồng hình tốt nhất ở mỗi độ phân giải, nét nhất đứng đầu. Cùng độ phân giải thì ưu tiên H.264 vì máy nào cũng mở được."""
+    """Bản tốt nhất ở mỗi độ phân giải, nét nhất đứng đầu. Cùng độ phân giải thì ưu tiên file có sẵn
+    hình và tiếng (tải ngay, không phải ghép), rồi tới H.264 vì máy nào cũng mở được."""
     best: dict[int, dict] = {}
-    rank = lambda f: (str(f.get("vcodec")).startswith("avc"), f.get("tbr") or f.get("vbr") or 0)
+    rank = lambda f: (bool(f.get("mux")), str(f.get("vcodec")).startswith("avc"), f.get("tbr") or f.get("vbr") or 0)
     for f in d.get("formats") or []:
         h = _short_side(f)
         if not h or f.get("vcodec") in (None, "none") or not _is_file(f):
@@ -272,15 +312,13 @@ def fb_progressive(d: dict) -> dict | None:
     return fs.get("hd") or fs.get("sd")
 
 
-def _progressive_height(url: str) -> int:
-    """Facebook ghi độ phân giải của file trong tham số efg (JSON mã hoá base64)."""
+def _bitrate(f: dict) -> float:
+    """Bitrate trung bình (bit/giây). Facebook ghi trong tham số efg của link; tbr trong danh sách là mức cao nhất nên tính ra dư."""
     try:
-        efg = parse_qs(urlparse(url).query).get("efg", [""])[0]
-        tag = json.loads(base64.urlsafe_b64decode(efg + "=" * (-len(efg) % 4))).get("vencode_tag", "")
-        m = re.search(r"(\d{3,4})p(?![a-z])", tag) or re.search(r"\.C3\.(\d{3,4})\.", tag)
-        return int(m.group(1)) if m else 0
+        efg = parse_qs(urlparse(f["url"]).query)["efg"][0]
+        return float(json.loads(base64.urlsafe_b64decode(efg + "=" * (-len(efg) % 4)))["bitrate"])
     except Exception:
-        return 0
+        return (f.get("tbr") or 0) * 1000
 
 
 def _size(d: dict, *fs) -> int | None:
@@ -288,7 +326,7 @@ def _size(d: dict, *fs) -> int | None:
     for f in fs:
         if not f:
             continue
-        n = f.get("filesize") or f.get("filesize_approx") or (f.get("tbr") or 0) * 125 * (d.get("duration") or 0)
+        n = f.get("filesize") or f.get("filesize_approx") or _bitrate(f) / 8 * (d.get("duration") or 0)
         if not n:
             return None
         total += n
@@ -299,11 +337,14 @@ def fb_options(d: dict, url: str) -> list:
     out, audio, enc = [], fb_audio(d), quote(url, safe="")
     for i, f in enumerate(fb_videos(d)[:5]):
         h = _short_side(f)
+        # Có sẵn hình và tiếng: trang web lấy thẳng từ Facebook, không qua máy chủ này.
+        fast = {"fast": f["url"], "file": f"{safe_name(d.get('title') or 'facebook')}_{h}p.mp4"} if f.get("mux") else {}
         out.append({
+            **fast, "codec": str(f.get("vcodec") or "")[:4],
             "tag": f"Gốc {h}p" if i == 0 else f"{h}p",
             "label": f"Chất lượng gốc {h}p" if i == 0 else f"{h}p",
             "note": "Nét nhất Facebook cung cấp, không nén lại" if i == 0 else "Nhẹ hơn bản gốc",
-            "path": f"/download?q={'goc' if i == 0 else h}&url={enc}", "main": i == 0, "video": True, "size": _size(d, f, audio)})
+            "path": f"/download?q={'goc' if i == 0 else h}&url={enc}", "main": i == 0, "video": True, "size": _size(d, f, None if f.get("mux") else audio)})
     return out
 
 
@@ -338,7 +379,8 @@ def _fb_fast(url: str, q: str):
     try:
         v, a = os.path.join(tmp, "v.mp4"), os.path.join(tmp, "a.mp4")
         if q in AUDIO:
-            if not audio or not _fetch([(audio["url"], a)]):
+            src = audio or next((f for f in fb_videos(d) if f.get("mux") and f.get("acodec") != "none"), None)
+            if not src or not _fetch([(src["url"], a)]):
                 return None
             dst, mime = _to_audio(a, q, os.path.join(tmp, "out")), AUDIO[q][4]
             name = base + "." + AUDIO[q][3]
@@ -349,8 +391,8 @@ def _fb_fast(url: str, q: str):
             if not vids:
                 return None
             f = vids[0]
-            split = f.get("acodec") in (None, "none")
-            if split and not audio and fb_progressive(d):
+            split = not f.get("mux")
+            if split and not audio and (fb_progressive(d) or {}).get("acodec") != "none":
                 return None  # không rõ luồng tiếng, để yt-dlp xử lý
             pairs = [(f["url"], v)] + ([(audio["url"], a)] if split and audio else [])
             if not _fetch(pairs):
@@ -479,7 +521,7 @@ def info(request: Request, url: str = Query(...)):
     prog = fb_progressive(d) if site in FB_DOMAINS else None
     if prog:
         # Link thẳng tới máy chủ Facebook: xem trước ngay trên trang, không tốn băng thông máy chủ này.
-        extra = {"preview": prog["url"], "fast": {"url": prog["url"], "height": _progressive_height(prog["url"]), "file": safe_name(d.get("title") or "facebook") + ".mp4"}}
+        extra = {"preview": prog["url"]}
 
     return {
         **extra,
