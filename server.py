@@ -503,11 +503,18 @@ def info(request: Request, url: str = Query(...)):
             url = _clean_fb(url)
 
     fb = fb_options(d, url) if site in FB_DOMAINS else []
+    if site == "tiktok.com":
+        # Bản TikTok "video only" không kèm tiếng: chỉ tính những bản có sẵn tiếng.
+        d = {**d, "formats": [f for f in d.get("formats") or [] if f.get("acodec") not in (None, "none")] or d.get("formats")}
     heights = sorted({f.get("height") for f in d.get("formats") or [] if f.get("vcodec") not in (None, "none") and f.get("height")}, reverse=True)
     top = heights[0] if heights else 0
     options = fb
     first = True
-    for h in [] if fb else HEIGHTS:
+    if site == "tiktok.com":
+        for h in sorted({_short_side(f) for f in d["formats"] or [] if f.get("vcodec") not in (None, "none")} - {0}, reverse=True):
+            options.append({"tag": f"{h}p", "label": f"Video {h}p không logo", "note": "Có sẵn tiếng", "path": f"/download?q={h}&url={quote(url, safe='')}", "main": first})
+            first = False
+    for h in [] if fb or site == "tiktok.com" else HEIGHTS:
         if top and h > top:
             continue
         label = {1080: "Full HD 1080p", 720: "HD 720p", 480: "480p", 360: "360p"}[h]
@@ -605,6 +612,9 @@ def _download(url: str, q: str, site: str):
         args = ["-f", "bv*+ba/b", "--merge-output-format", "mp4", "-S", f"res:{h},vcodec:h264,acodec:m4a"]
     else:
         args = ["-f", "bv*+ba/b", "--merge-output-format", "mp4", "-S", "res,vcodec:h264,acodec:m4a"]
+    if site == "tiktok.com":
+        # "ba" của TikTok là nhạc nền chứ không phải tiếng của video, nên lấy file có sẵn hình và tiếng.
+        args[1] = "b/bv*+ba"
     cmd = ["yt-dlp", *cookie_args(), "--no-playlist", "--playlist-items", "1", "--match-filter", f"duration<=?{MAX_SECONDS}", "-o", out, *args, url]
     try:
         p = subprocess.run(cmd, timeout=900, capture_output=True, text=True)

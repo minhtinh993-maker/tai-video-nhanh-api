@@ -208,7 +208,13 @@ async function fromTikTokPage(link) {
   const options = [];
   // Mỗi mức độ phân giải TikTok cung cấp -> một lựa chọn (1080p, 720p, 540p...)
   const seen = new Set();
-  const gears = (v.bitrateInfo || [])
+  // Bản "dash" chỉ có hình, tiếng nằm ở file riêng: không đưa cho người dùng vì tải về sẽ mất tiếng.
+  const silent = (b) => /dash/i.test(b.Format || "") || /\/media-video-/.test((b.PlayAddr && b.PlayAddr.UrlList && b.PlayAddr.UrlList[0]) || "");
+  const side = (b) => Math.min((b.PlayAddr && b.PlayAddr.Height) || 0, (b.PlayAddr && b.PlayAddr.Width) || 0);
+  const all = v.bitrateInfo || [];
+  const top = Math.max(0, ...all.filter((b) => !silent(b)).map(side));
+  const sharper = all.some((b) => silent(b) && side(b) > top); // có bản nét hơn nhưng không kèm tiếng
+  const gears = all.filter((b) => !silent(b))
     .map((b) => ({ h: Math.min((b.PlayAddr && b.PlayAddr.Height) || 0, (b.PlayAddr && b.PlayAddr.Width) || 0) || (b.PlayAddr && b.PlayAddr.Height) || 0, url: b.PlayAddr && b.PlayAddr.UrlList && b.PlayAddr.UrlList[0], size: b.PlayAddr && b.PlayAddr.DataSize }))
     .filter((g) => g.url && g.h && !seen.has(g.h) && seen.add(g.h))
     .sort((a, b) => b.h - a.h);
@@ -218,6 +224,7 @@ async function fromTikTokPage(link) {
   if (it.music && it.music.playUrl) options.push({ tag: "MP3", label: "Chỉ âm thanh", note: "Nhạc nền", url: it.music.playUrl, file: name + ".mp3" });
   if (!options.length) return { err: "TikTok: không có link video" };
   return {
+    sharper,
     out: {
       ok: true, title: it.desc || "", author: au.nickname || au.uniqueId || "", handle: au.uniqueId || "",
       cover: v.cover || v.originCover || null, duration: v.duration || 0,
@@ -262,7 +269,7 @@ async function handleInfo(url, env) {
   // Nhớ kết quả 10 phút: dán lại cùng một link là có ngay.
   const id = (link.match(/\/(?:video|photo)\/(\d+)/) || [])[1];
   const cache = typeof caches !== "undefined" ? caches.default : null;
-  const key = id ? new Request("https://cache.tainhanh/tt/" + id) : null;
+  const key = id ? new Request("https://cache.tainhanh/tt2/" + id) : null;
   if (cache && key) {
     const hit = await cache.match(key);
     if (hit) { const r = new Response(hit.body, hit); r.headers.set("x-cache", "hit"); return r; }
@@ -272,7 +279,13 @@ async function handleInfo(url, env) {
   let errs = [];
   const skip = url.searchParams.get("backend") === "1"; // hai nguồn đầu vừa lỗi xong
   const tw = skip ? Promise.reject("") : fromTikwm(link).then((t) => t.d ? tikwmResult(t.d) : Promise.reject(t.err));
-  const pg = skip ? Promise.reject("") : fromTikTokPage(link).catch(() => ({ err: "TikTok: kết nối lỗi" })).then((p) => p.out ? p.out : Promise.reject(p.err));
+  const pg = skip ? Promise.reject("") : fromTikTokPage(link).catch(() => ({ err: "TikTok: kết nối lỗi" })).then(async (p) => {
+    if (!p.out) throw p.err;
+    if (!p.sharper) return p.out;
+    // TikTok chỉ cho bản nét dạng không tiếng: chờ bản HD có tiếng của tikwm. Không có thì
+    // dùng bản có tiếng của TikTok và báo trình duyệt tự hỏi tikwm bằng lượt riêng.
+    return tw.catch(() => ({ ...p.out, better: link }));
+  });
   let out = null;
   try { out = await Promise.any([tw, pg]); }
   catch (e) { errs = (e.errors || []).map(String); }
@@ -593,6 +606,7 @@ f.addEventListener("submit", async (e) => {
     const api = "/api/info?url=" + encodeURIComponent(link);
     let d = await (await fetch(api + "&client=1")).json();
     if (!d.ok && d.retry === "client") d = await viaBrowser(d.link) || await (await fetch(api + "&backend=1")).json();
+    else if (d.ok && d.better) d = await viaBrowser(d.better) || d;
     clearTimeout(slow); say("");
     if (!d.ok) { say(d.error, true); return; }
     render(d);
